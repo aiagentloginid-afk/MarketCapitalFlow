@@ -77,7 +77,12 @@ function App() {
 
   // WebSocket 연결
   useEffect(() => {
-    const ws = new WebSocket('ws://127.0.0.1:8000/ws')
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const wsUrl = import.meta.env.DEV
+      ? 'ws://127.0.0.1:8000/ws'
+      : `${protocol}//${window.location.host}/ws`
+
+    const ws = new WebSocket(wsUrl)
 
     ws.onopen = () => {
       setConnectionStatus('연결됨')
