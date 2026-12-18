@@ -3,12 +3,174 @@ from datetime import datetime, timedelta
 import asyncio
 import json
 import os
+import base64
+import hashlib
+import hmac
+import time
+
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from fastapi.responses import JSONResponse
 
 from realtime_collector import run_collector, normalize_stock_code
 
+
+# =========================================================
+# 환경변수 및 인증 설정
+# =========================================================
+
+load_dotenv()
+
+AUTH_USERNAME = os.getenv("AUTH_USERNAME", "")
+AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY", "")
+AUTH_PASSWORD_HASH = os.getenv("AUTH_PASSWORD_HASH", "")
+
+AUTH_COOKIE_NAME = "mcf_session"
+AUTH_SESSION_MAX_AGE = 7 * 24 * 60 * 60
+
+
+# =========================================================
+# 인증 보안 함수
+# =========================================================
+
+def base64url_encode(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def base64url_decode(data):
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def verify_password(password):
+    try:
+        algorithm, iterations, salt, expected_hash = (
+            AUTH_PASSWORD_HASH.split("$")
+        )
+
+        if algorithm != "pbkdf2_sha256":
+            return False
+
+        iterations = int(iterations)
+
+        if iterations <= 0 or iterations > 2_000_000:
+            return False
+
+        salt_bytes = base64url_decode(salt)
+        expected_bytes = base64url_decode(expected_hash)
+
+        actual_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt_bytes,
+            iterations
+        )
+
+        return hmac.compare_digest(
+            actual_hash,
+            expected_bytes
+        )
+
+    except (ValueError, TypeError):
+        return False
+
+
+def create_session_token(username):
+    expires_at = int(time.time()) + AUTH_SESSION_MAX_AGE
+
+    payload = f"{username}|{expires_at}".encode("utf-8")
+
+    encoded_payload = base64url_encode(payload)
+
+    signature = hmac.new(
+        AUTH_SECRET_KEY.encode("utf-8"),
+        encoded_payload.encode("utf-8"),
+        hashlib.sha256
+    ).digest()
+
+    return (
+        encoded_payload
+        + "."
+        + base64url_encode(signature)
+    )
+
+
+def verify_session_token(token):
+    if not token or not AUTH_SECRET_KEY:
+        return False
+
+    try:
+        encoded_payload, encoded_signature = token.split(".")
+
+        expected_signature = hmac.new(
+            AUTH_SECRET_KEY.encode("utf-8"),
+            encoded_payload.encode("utf-8"),
+            hashlib.sha256
+        ).digest()
+
+        supplied_signature = base64url_decode(
+            encoded_signature
+        )
+
+        if not hmac.compare_digest(
+            expected_signature,
+            supplied_signature
+        ):
+            return False
+
+        payload = base64url_decode(
+            encoded_payload
+        ).decode("utf-8")
+
+        username, expires_at = payload.rsplit("|", 1)
+
+        if username != AUTH_USERNAME:
+            return False
+
+        if int(expires_at) < int(time.time()):
+            return False
+
+        return True
+
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return False
+
+
+def is_secure_request(request):
+    forwarded_proto = request.headers.get(
+        "x-forwarded-proto", ""
+    ).split(",")[0].strip().lower()
+
+    if forwarded_proto == "https":
+        return True
+
+    cf_visitor = request.headers.get("cf-visitor", "")
+
+    return '"scheme":"https"' in cf_visitor.replace(" ", "")
+
+
+def is_secure_websocket(websocket):
+    forwarded_proto = websocket.headers.get(
+        "x-forwarded-proto", ""
+    ).split(",")[0].strip().lower()
+
+    if forwarded_proto == "https":
+        return True
+
+    cf_visitor = websocket.headers.get("cf-visitor", "")
+
+    return '"scheme":"https"' in cf_visitor.replace(" ", "")
+
+
+def get_authenticated_user(request):
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+
+    if verify_session_token(token):
+        return AUTH_USERNAME
+
+    return None
 
 # =========================================================
 # 저장 파일
@@ -1350,7 +1512,95 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# =========================================================
+# 로그인 / 로그아웃 / 인증 상태 API
+# =========================================================
 
+@app.post("/api/auth/login")
+async def login(request: Request):
+
+    if not AUTH_USERNAME or not AUTH_SECRET_KEY or not AUTH_PASSWORD_HASH:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "서버 인증 설정을 확인해 주세요."}
+        )
+
+    try:
+        data = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "잘못된 요청입니다."}
+        )
+
+    username = str(data.get("username", ""))
+    password = str(data.get("password", ""))
+
+    username_valid = hmac.compare_digest(
+        username,
+        AUTH_USERNAME
+    )
+
+    password_valid = verify_password(password)
+
+    if not (username_valid and password_valid):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "아이디 또는 비밀번호가 올바르지 않습니다."}
+        )
+
+    token = create_session_token(AUTH_USERNAME)
+
+    response = JSONResponse({
+        "authenticated": True,
+        "username": AUTH_USERNAME
+    })
+
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=AUTH_SESSION_MAX_AGE,
+        httponly=True,
+        secure=is_secure_request(request),
+        samesite="lax",
+        path="/"
+    )
+
+    return response
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+
+    username = get_authenticated_user(request)
+
+    if not username:
+        return JSONResponse(
+            status_code=401,
+            content={"authenticated": False}
+        )
+
+    return {
+        "authenticated": True,
+        "username": username
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout():
+
+    response = JSONResponse({
+        "authenticated": False
+    })
+
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax"
+    )
+
+    return response
 # =========================================================
 # 기본 HTTP
 # =========================================================
@@ -1369,6 +1619,12 @@ def home():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    # 로그인 쿠키 인증
+    token = websocket.cookies.get(AUTH_COOKIE_NAME)
+
+    if not verify_session_token(token):
+        await websocket.close(code=1008)
+        return
 
     await websocket.accept()
 

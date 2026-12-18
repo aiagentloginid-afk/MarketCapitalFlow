@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from 'react'
 import './App.css'
 
@@ -10,6 +11,109 @@ function App() {
   const [themeResults, setThemeResults] = useState([])
   const [marketSummary, setMarketSummary] = useState(null)
   const [connectionStatus, setConnectionStatus] = useState('연결 중')
+
+  // 로그인 상태
+  const [authChecking, setAuthChecking] = useState(true)
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [authError, setAuthError] = useState('')
+  const [authSubmitting, setAuthSubmitting] = useState(false)
+
+  // 최초 접속 시 로그인 상태 확인
+  useEffect(() => {
+    let cancelled = false
+
+    const checkAuthentication = async () => {
+      try {
+        const response = await fetch('/api/auth/me', {
+          method: 'GET',
+          credentials: 'same-origin'
+        })
+
+        if (!cancelled) {
+          setIsAuthenticated(response.ok)
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setAuthError('서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.')
+        }
+      } finally {
+        if (!cancelled) {
+          setAuthChecking(false)
+        }
+      }
+    }
+
+    checkAuthentication()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 로그인 처리
+  const handleLogin = async (event) => {
+    event.preventDefault()
+
+    if (authSubmitting) return
+
+    setAuthSubmitting(true)
+    setAuthError('')
+
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          username,
+          password
+        })
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        setAuthError(
+          result.detail || '로그인에 실패했습니다.'
+        )
+        return
+      }
+
+      setPassword('')
+      setIsAuthenticated(true)
+    } catch (error) {
+      setAuthError('서버에 연결할 수 없습니다. 다시 시도해 주세요.')
+    } finally {
+      setAuthSubmitting(false)
+    }
+  }
+
+  // 로그아웃 처리
+  const handleLogout = async () => {
+    try {
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin'
+      })
+
+      if (!response.ok) {
+        setAuthError('로그아웃에 실패했습니다. 다시 시도해 주세요.')
+        return
+      }
+
+      setIsAuthenticated(false)
+      setUsername('')
+      setPassword('')
+      setAuthError('')
+      setConnectionStatus('연결 종료')
+    } catch (error) {
+      setAuthError('서버에 연결할 수 없습니다.')
+    }
+  }
 
   // 서버 시장 요약 데이터 구조에 맞춰 값 추출
   const getMarket = (market) => marketSummary?.[market] || {}
@@ -75,12 +179,12 @@ function App() {
     return rateB - rateA
   })
 
-  // WebSocket 연결
+  // 로그인 인증이 완료된 경우에만 WebSocket 연결
   useEffect(() => {
+    if (!isAuthenticated) return
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = import.meta.env.DEV
-      ? 'ws://127.0.0.1:8000/ws'
-      : `${protocol}//${window.location.host}/ws`
+    const wsUrl = `${protocol}//${window.location.host}/ws`
 
     const ws = new WebSocket(wsUrl)
 
@@ -167,7 +271,7 @@ function App() {
     return () => {
       ws.close()
     }
-  }, [])
+  }, [isAuthenticated])
 
   // 거래대금 숫자 표시
   const formatTradingValue = (value) => {
@@ -287,6 +391,84 @@ function App() {
     )
   }
 
+  // 로그인 상태 확인 중
+  if (authChecking) {
+    return (
+      <div className="login-screen">
+        <div className="login-card">
+          <div className="brand-icon">M</div>
+          <h1>MARKET CAPITAL FLOW</h1>
+          <p>로그인 상태를 확인하고 있습니다.</p>
+        </div>
+      </div>
+    )
+  }
+
+  // 로그인 화면
+  if (!isAuthenticated) {
+    return (
+      <div className="login-screen">
+        <div className="login-card">
+          <div className="brand-icon">M</div>
+
+          <h1>MARKET CAPITAL FLOW</h1>
+          <span className="login-subtitle">
+            REAL-TIME MARKET INTELLIGENCE
+          </span>
+
+          <div className="login-divider"></div>
+
+          <h2>로그인</h2>
+          <p>서비스 이용을 위해 로그인해 주세요.</p>
+
+          <form className="login-form" onSubmit={handleLogin}>
+            <label htmlFor="login-username">아이디</label>
+
+            <input
+              id="login-username"
+              type="text"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              placeholder="아이디 입력"
+              autoComplete="username"
+              required
+            />
+
+            <label htmlFor="login-password">비밀번호</label>
+
+            <input
+              id="login-password"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="비밀번호 입력"
+              autoComplete="current-password"
+              required
+            />
+
+            {authError && (
+              <div className="login-error">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+            >
+              {authSubmitting ? '로그인 중...' : '로그인'}
+            </button>
+          </form>
+
+          <div className="login-footer">
+            MARKET CAPITAL FLOW · PRIVATE ACCESS
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // 로그인 성공 후 기존 대시보드
   return (
     <div className="dashboard">
       <header className="topbar">
@@ -309,6 +491,14 @@ function App() {
           <span className="market-time">
             KOSPI / KOSDAQ
           </span>
+
+          <button
+            className="logout-button"
+            onClick={handleLogout}
+            type="button"
+          >
+            로그아웃
+          </button>
         </div>
       </header>
 
@@ -329,7 +519,7 @@ function App() {
           </div>
         </section>
 
-                {/* 시장 요약: 3개 카드 */}
+        {/* 시장 요약: 3개 카드 */}
         <section className="summary-grid">
 
           {/* 1번 카드: 코스피·코스닥 지수 */}
