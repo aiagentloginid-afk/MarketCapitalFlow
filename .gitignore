@@ -1,0 +1,26 @@
+﻿# 비밀값 (절대 올리지 않음)
+.env
+.env.*
+
+# Python 가상환경 / 캐시
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# 에디터 설정
+.idea/
+
+# Frontend 빌드/패키지
+frontend/node_modules/
+frontend/dist/
+
+# 실행 중 생성되는 캐시/상태 파일
+infostock_theme_cache.json
+minute_ranking_state.json
+
+# 로컬 백업 / 테스트 파일 (필요 시 아래 줄은 지워도 됨)
+*_backup*.py
+*_backup*.jsx
+realtime_test.py
+test_theme.py
